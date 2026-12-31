@@ -219,3 +219,19 @@ def load_all_data():
 
 
 def append_row_by_header(ws, row_dict: dict, default_headers: list[str]):
+    headers = ws.row_values(1) or default_headers
+    values = [row_dict.get(h, "") for h in headers]
+    ws.append_row(values, value_input_option="USER_ENTERED")
+
+
+def get_prev_keep_counts(df_denom: pd.DataFrame) -> dict[int, int]:
+    if df_denom.empty:
+        return {d: 0 for d in DENOMINATIONS}
+    last_row = df_denom.iloc[-1]
+    result = {}
+    for d in DENOMINATIONS:
+        val = last_row.get(f"next_keep_{d}", 0)
+        if pd.isna(val) or val == "":
+            val = last_row.get(f"counted_{d}", 0)
+        result[d] = int(float(val or 0))
+    return result
