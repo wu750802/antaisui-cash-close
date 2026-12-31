@@ -1,4 +1,3 @@
-Python
 from datetime import date
 import gspread
 import pandas as pd
