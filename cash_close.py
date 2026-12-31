@@ -1,369 +1,404 @@
-from datetime import date
+import json
+import re
+from datetime import date, datetime
+
 import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
 
-DENOMS = [1000, 500, 100, 50, 10, 5, 1]
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
-DAILY_HEADER = [
-    "biz_date",
-    "year_month",
-    "open_total",
-    "close_total",
-    "cash_sales",
-    "line_pay_sales",
-    "total_sales",
-    "bank_name",
-    "bank_transfer",
-    "petty_open",
-    "petty_transfer",
-    "petty_spent",
-    "petty_close",
+
+DAILY_HEADERS = [
+    "date",
+    "shift_operator",
+    "pos_cash",
+    "line_pay",
+    "other_revenue",
+    "total_revenue",
+    "petty_cash_spent",
+    "expected_cash",
+    "counted_cash",
+    "cash_diff",
+    "keep_cash",
+    "expected_deposit",
+    "deposit_total",
     "deposit_detail",
-    "petty_usage_summary",
-    "note",
-    "updated_by",
+    "deposit_taishin",
+    "deposit_ctbc",
+    "notes",
+    "updated_at",
 ]
-DENOM_HEADER = ["biz_date", "denom", "open_qty", "close_qty", "deposit_qty"]
-PETTY_HEADER = ["biz_date", "seq", "item", "amount", "updated_by"]
+
+DENOM_HEADERS = [
+    "date",
+    "denom_1000",
+    "denom_500",
+    "denom_100",
+    "denom_50",
+    "denom_20",
+    "denom_10",
+    "denom_5",
+    "denom_1",
+    "denom_total",
+    "updated_at",
+]
+
+PETTY_HEADERS = [
+    "date",
+    "category",
+    "item",
+    "amount",
+    "account",
+    "operator",
+    "notes",
+    "created_at",
+]
+
+DENOMINATIONS = [1000, 500, 100, 50, 20, 10, 5, 1]
 
 
-def to_int(val, default=0):
-    if val is None or val == "":
-        return default
-    try:
-        return int(float(str(val).replace(",", "")))
-    except ValueError:
-        return default
+def _normalize_private_key(raw_key: str) -> str:
+    """清理常見的 TOML/PEM 貼上問題，避免 MalformedFraming 或 Invalid symbol 61。"""
+    key = str(raw_key or "").strip()
 
+    # 若誤貼成 JSON 片段（例如包含 "private_key": "..."）
+    if key.startswith('"private_key"'):
+        try:
+            wrapped = "{" + key.rstrip(",") + "}"
+            parsed = json.loads(wrapped)
+            key = str(parsed.get("private_key", "")).strip()
+        except Exception:
+            pass
 
-@st.cache_resource
-def get_gsheet_client():
-    creds = Credentials.from_service_account_info(
-        st.secrets["gcp_service_account"], scopes=SCOPES
+    # 移除外層多餘引號或尾端逗號
+    if (key.startswith('"') and key.endswith('"')) or (
+        key.startswith("'") and key.endswith("'")
+    ):
+        key = key[1:-1]
+
+    # 還原字面 \n / \r\n 為真實換行
+    key = key.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
+
+    # 抽取 BEGIN / END PRIVATE KEY 區塊，避免頭尾混入 '=' 或雜字
+    match = re.search(
+        r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)(.*?)(-----END [A-Z ]*PRIVATE KEY-----)",
+        key,
+        flags=re.DOTALL,
     )
+    if match:
+        header, body, footer = match.groups()
+        # PEM 主體只保留合法 Base64 字元與換行
+        clean_body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
+        wrapped_body = "\n".join(
+            clean_body[i : i + 64] for i in range(0, len(clean_body), 64)
+        )
+        key = f"{header}\n{wrapped_body}\n{footer}\n"
+
+    return key
+
+
+@st.cache_resource(show_spinner=False)
+def get_gspread_client():
+    if "gcp_service_account" not in st.secrets:
+        raise ValueError("缺少 [gcp_service_account] Secrets 設定。")
+
+    raw_info = dict(st.secrets["gcp_service_account"])
+    if "private_key" not in raw_info or not raw_info["private_key"]:
+        raise ValueError("Secrets 中缺少 private_key。")
+
+    raw_info["private_key"] = _normalize_private_key(raw_info["private_key"])
+
+    creds = Credentials.from_service_account_info(raw_info, scopes=SCOPES)
     return gspread.authorize(creds)
 
 
-def get_worksheets():
-    gc = get_gsheet_client()
-    sh = gc.open_by_key(st.secrets["SHEET_ID"])
-    ws_daily = sh.worksheet("daily_close")
-    ws_denom = sh.worksheet("denom_counts")
+def get_spreadsheet():
+    sheet_id = str(st.secrets.get("SHEET_ID", "")).strip()
+    if not sheet_id:
+        raise ValueError("Secrets 中缺少 SHEET_ID。")
+    client = get_gspread_client()
+    return client.open_by_key(sheet_id)
+
+
+def _ensure_worksheet(spreadsheet, title: str, headers: list[str]):
     try:
-        ws_petty = sh.worksheet("petty_cash_logs")
+        ws = spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
-        ws_petty = sh.add_worksheet(title="petty_cash_logs", rows=1000, cols=5)
-        ws_petty.append_row(PETTY_HEADER)
+        ws = spreadsheet.add_worksheet(title=title, rows=500, cols=max(20, len(headers) + 2))
+
+    existing = ws.row_values(1)
+    if not existing:
+        ws.update("A1", [headers])
+    else:
+        # 若缺新欄位（例如 deposit_taishin, deposit_ctbc），自動補在最後
+        missing = [h for h in headers if h not in existing]
+        if missing:
+            updated_headers = existing + missing
+            ws.update("A1", [updated_headers])
+    return ws
+
+
+def get_worksheets():
+    sh = get_spreadsheet()
+    ws_daily = _ensure_worksheet(sh, "daily_close", DAILY_HEADERS)
+    ws_denom = _ensure_worksheet(sh, "denom_counts", DENOM_HEADERS)
+    ws_petty = _ensure_worksheet(sh, "petty_cash_logs", PETTY_HEADERS)
     return ws_daily, ws_denom, ws_petty
 
 
-@st.cache_data(ttl=15)
+def _records_to_df(ws, headers: list[str]) -> pd.DataFrame:
+    rows = ws.get_all_values()
+    if not rows:
+        return pd.DataFrame(columns=headers)
+
+    actual_headers = [h.strip() for h in rows[0]]
+    data_rows = rows[1:]
+    normalized = []
+    for r in data_rows:
+        if not any(cell.strip() for cell in r):
+            continue
+        padded = r + [""] * max(0, len(actual_headers) - len(r))
+        normalized.append(padded[: len(actual_headers)])
+
+    df = pd.DataFrame(normalized, columns=actual_headers)
+    for col in headers:
+        if col not in df.columns:
+            df[col] = ""
+    return df
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def load_data():
     ws_daily, ws_denom, ws_petty = get_worksheets()
-    df_daily = pd.DataFrame(ws_daily.get_all_records())
-    df_denom = pd.DataFrame(ws_denom.get_all_records())
-    df_petty = pd.DataFrame(ws_petty.get_all_records())
+
+    df_daily = _records_to_df(ws_daily, DAILY_HEADERS)
+    df_denom = _records_to_df(ws_denom, DENOM_HEADERS)
+    df_petty = _records_to_df(ws_petty, PETTY_HEADERS)
+
+    for col in [
+        "pos_cash",
+        "line_pay",
+        "other_revenue",
+        "total_revenue",
+        "petty_cash_spent",
+        "expected_cash",
+        "counted_cash",
+        "cash_diff",
+        "keep_cash",
+        "expected_deposit",
+        "deposit_total",
+        "deposit_taishin",
+        "deposit_ctbc",
+    ]:
+        if col in df_daily.columns:
+            df_daily[col] = pd.to_numeric(df_daily[col], errors="coerce").fillna(0)
+
+    for col in ["amount"]:
+        if col in df_petty.columns:
+            df_petty[col] = pd.to_numeric(df_petty[col], errors="coerce").fillna(0)
+
     return df_daily, df_denom, df_petty
 
 
-def get_prev_closing(df_daily: pd.DataFrame, df_denom: pd.DataFrame, biz_date_str: str):
-    if df_daily.empty or "biz_date" not in df_daily.columns:
-        return {}, 0
-    df = df_daily.copy()
-    df["biz_date"] = df["biz_date"].astype(str)
-    prev = df[df["biz_date"] < biz_date_str].sort_values("biz_date", ascending=False)
-    if prev.empty:
-        return {}, 0
-
-    prev_row = prev.iloc[0]
-    prev_date = prev_row["biz_date"]
-    prev_petty_close = to_int(prev_row.get("petty_close"), 0)
-
-    next_open = {}
-    if not df_denom.empty and "biz_date" in df_denom.columns:
-        d_df = df_denom.copy()
-        d_df["biz_date"] = d_df["biz_date"].astype(str)
-        d_rows = d_df[d_df["biz_date"] == prev_date]
-        for _, r in d_rows.iterrows():
-            denom = to_int(r.get("denom"))
-            close_qty = to_int(r.get("close_qty"))
-            dep_qty = to_int(r.get("deposit_qty"))
-            next_open[denom] = max(0, close_qty - dep_qty)
-    return next_open, prev_petty_close
+def append_row_by_header(ws, row_dict: dict, default_headers: list[str]):
+    headers = ws.row_values(1) or default_headers
+    values = [row_dict.get(h, "") for h in headers]
+    ws.append_row(values, value_input_option="USER_ENTERED")
 
 
-def replace_date_rows(ws, biz_date_str: str, new_rows: list, header: list):
-    all_vals = ws.get_all_values()
-    body = all_vals[1:] if len(all_vals) > 1 else []
-    kept = [r for r in body if r and str(r[0]) != biz_date_str]
-    ws.clear()
-    ws.append_rows([header] + kept + new_rows, value_input_option="USER_ENTERED")
+# ---------------- UI ----------------
+st.set_page_config(
+    page_title="安泰穗咖啡商行｜每日結帳系統",
+    page_icon="☕",
+    layout="wide",
+)
 
-
-def upsert_daily_close(row_data: list, denom_rows: list, petty_rows: list, biz_date_str: str):
-    ws_daily, ws_denom, ws_petty = get_worksheets()
-
-    dates = ws_daily.col_values(1)
-    if biz_date_str in dates:
-        row_idx = dates.index(biz_date_str) + 1
-        ws_daily.update(f"A{row_idx}:Q{row_idx}", [row_data], value_input_option="USER_ENTERED")
-    else:
-        ws_daily.append_row(row_data, value_input_option="USER_ENTERED")
-
-    replace_date_rows(ws_denom, biz_date_str, denom_rows, DENOM_HEADER)
-    replace_date_rows(ws_petty, biz_date_str, petty_rows, PETTY_HEADER)
-    st.cache_data.clear()
-
-
-st.set_page_config(page_title="安泰穗每日現金結帳", layout="centered")
 st.title("安泰穗咖啡商行｜每日結帳系統")
 
-if st.button("重新同步雲端資料"):
-    st.cache_data.clear()
-    st.rerun()
+col_sync, col_info = st.columns([1, 3])
+with col_sync:
+    if st.button("重新同步雲端資料", use_container_width=True):
+        st.cache_data.clear()
+        st.cache_resource.clear()
+        st.rerun()
 
-df_daily, df_denom, df_petty = load_data()
+try:
+    df_daily, df_denom, df_petty = load_data()
+except Exception as e:
+    st.error(f"雲端連線或讀取失敗：{type(e).__name__} — {e}")
+    with st.expander("排查重點"):
+        st.markdown(
+            """
+            - 確認 Google Sheet 已共用給 `antaisui@project-df1301b2-f667-4aa5-9be.iam.gserviceaccount.com`（權限：**編輯者**）。
+            - 確認 Google Cloud 專案已啟用 **Google Sheets API** 與 **Google Drive API**。
+            - 確認 Streamlit Secrets 的 `[gcp_service_account]` 格式正確且已按 **Save**。
+            """
+        )
+    st.stop()
 
-tab_close, tab_history, tab_month = st.tabs(["今日結帳", "歷史查詢", "整月總覽"])
+tab_close, tab_petty, tab_history = st.tabs(["每日結帳", "零用金紀錄", "歷史明細"])
 
-# ---------------- Tab 1: 今日結帳 ----------------
 with tab_close:
-    col_top1, col_top2 = st.columns(2)
-    biz_date = col_top1.date_input("結帳日期", value=date.today())
-    updated_by = col_top2.selectbox("盤點人", ["岱蓉", "俊安"])
-    biz_date_str = biz_date.strftime("%Y%m%d")
-    ym_str = biz_date.strftime("%Y%m")
+    st.subheader("基本資訊與營收")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        close_date = st.date_input("結帳日期", value=date.today())
+    with c2:
+        shift_operator = st.text_input("當班人員", value="安")
+    with c3:
+        pos_cash = st.number_input("POS 現金營收", min_value=0, step=10, value=0)
 
-    existing_dates = set(df_daily["biz_date"].astype(str)) if (not df_daily.empty and "biz_date" in df_daily.columns) else set()
-    is_update = biz_date_str in existing_dates
-    if is_update:
-        st.info(f"{biz_date_str} 已有結帳紀錄；若要修改請勾選下方確認覆蓋。")
+    c4, c5, c6 = st.columns(3)
+    with c4:
+        line_pay = st.number_input("LINE Pay / 行動支付", min_value=0, step=10, value=0)
+    with c5:
+        other_revenue = st.number_input("其他營收", min_value=0, step=10, value=0)
+    with c6:
+        petty_cash_spent = st.number_input("當日零用金支出", min_value=0, step=10, value=0)
 
-    prev_open_denoms, prev_petty_close = get_prev_closing(df_daily, df_denom, biz_date_str)
+    total_revenue = pos_cash + line_pay + other_revenue
 
-    st.subheader("1. 櫃台面額盤點（期初／結帳／轉存）")
-    h1, h2, h3, h4 = st.columns([1.0, 1.4, 1.4, 1.4])
-    h1.markdown("**面額**")
-    h2.markdown("**期初**")
-    h3.markdown("**結帳**")
-    h4.markdown("**轉存**")
+    st.subheader("面額盤點")
+    denom_counts = {}
+    d_cols = st.columns(4)
+    for idx, denom in enumerate(DENOMINATIONS):
+        with d_cols[idx % 4]:
+            denom_counts[denom] = st.number_input(
+                f"{denom} 元張/枚數", min_value=0, step=1, value=0, key=f"denom_{denom}"
+            )
+    counted_cash = sum(denom * cnt for denom, cnt in denom_counts.items())
 
-    denom_rows = []
-    open_total = 0
-    close_total = 0
-    bank_transfer = 0
-    deposit_parts = []
+    st.subheader("留存與結餘轉存銀行")
+    k1, k2, k3 = st.columns(3)
+    with k1:
+        keep_cash = st.number_input("隔日找零金留存", min_value=0, step=100, value=3000)
+    with k2:
+        expected_cash = max(0, pos_cash - petty_cash_spent)
+        cash_diff = counted_cash - expected_cash
+        st.metric("盤點現金 / 差額", f"{counted_cash:,} 元", delta=f"{cash_diff:+,} 元")
+    with k3:
+        expected_deposit = max(0, counted_cash - keep_cash)
+        st.metric("建議轉存結餘", f"{expected_deposit:,} 元")
 
-    for d in DENOMS:
-        default_open = prev_open_denoms.get(d, 0)
-        c1, c2, c3, c4 = st.columns([1.0, 1.4, 1.4, 1.4])
-        c1.markdown(f"**{d}**")
-        o_qty = c2.number_input(f"o_{d}_{biz_date_str}", min_value=0, step=1, value=int(default_open), label_visibility="collapsed")
-        c_qty = c3.number_input(f"c_{d}_{biz_date_str}", min_value=0, step=1, value=int(default_open), label_visibility="collapsed")
-        dep_qty = c4.number_input(f"d_{d}_{biz_date_str}", min_value=0, step=1, value=0, label_visibility="collapsed")
+    # 兩個並排數字框：台新 / 中信
+    b1, b2 = st.columns(2)
+    with b1:
+        deposit_taishin = st.number_input("台新銀行轉入", min_value=0, step=100, value=0)
+    with b2:
+        deposit_ctbc = st.number_input("中信銀行轉入", min_value=0, step=100, value=0)
 
-        if dep_qty > c_qty:
-            st.warning(f"{d} 元轉存數量（{dep_qty}）大於結帳數量（{c_qty}）。")
+    deposit_total = deposit_taishin + deposit_ctbc
+    parts = []
+    if deposit_taishin > 0:
+        parts.append(f"台新 {deposit_taishin:,}")
+    if deposit_ctbc > 0:
+        parts.append(f"中信 {deposit_ctbc:,}")
+    deposit_detail = " / ".join(parts) if parts else "無"
 
-        open_total += int(o_qty) * d
-        close_total += int(c_qty) * d
-        bank_transfer += int(dep_qty) * d
-        if dep_qty > 0:
-            deposit_parts.append(f"{int(dep_qty)}*{d}")
-        denom_rows.append([biz_date_str, d, int(o_qty), int(c_qty), int(dep_qty)])
+    deposit_diff = deposit_total - expected_deposit
+    st.caption(f"轉存合計：**{deposit_total:,} 元**（{deposit_detail}）")
+    if deposit_diff != 0:
+        st.warning(f"轉存合計與建議轉存結餘相差 {deposit_diff:+,} 元，請確認是否為跨日補存或留存調整。")
 
-    deposit_detail = "+".join(deposit_parts) + (f"={bank_transfer}" if deposit_parts else "")
+    notes = st.text_area("備註", placeholder="例如：台新存零錢、其餘轉中信、發票／收據說明")
 
-    st.subheader("2. LINE Pay、轉存與零用金結算")
-    col_p1, col_p2 = st.columns(2)
-    line_pay_sales = col_p1.number_input("LINE Pay 收入", min_value=0, step=10, value=0)
-    bank_name = col_p2.text_input("轉存帳戶", value="台新")
+    if st.button("儲存今日結帳", type="primary", use_container_width=True):
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ws_daily, ws_denom, _ = get_worksheets()
 
-    col_k1, col_k2 = st.columns(2)
-    petty_open = col_k1.number_input("期初零用金", min_value=0, step=100, value=int(prev_petty_close))
-    petty_transfer = col_k2.number_input("轉入零用金", min_value=0, step=100, value=0)
+        daily_row = {
+            "date": close_date.isoformat(),
+            "shift_operator": shift_operator.strip(),
+            "pos_cash": pos_cash,
+            "line_pay": line_pay,
+            "other_revenue": other_revenue,
+            "total_revenue": total_revenue,
+            "petty_cash_spent": petty_cash_spent,
+            "expected_cash": expected_cash,
+            "counted_cash": counted_cash,
+            "cash_diff": cash_diff,
+            "keep_cash": keep_cash,
+            "expected_deposit": expected_deposit,
+            "deposit_total": deposit_total,
+            "deposit_detail": deposit_detail,
+            "deposit_taishin": deposit_taishin,
+            "deposit_ctbc": deposit_ctbc,
+            "notes": notes.strip(),
+            "updated_at": now_str,
+        }
+        append_row_by_header(ws_daily, daily_row, DAILY_HEADERS)
 
-    st.markdown("**今日零用金使用紀錄內容**")
-    default_petty_df = pd.DataFrame(columns=["項目／用途", "金額"])
-    if not df_petty.empty and "biz_date" in df_petty.columns:
-        p_sub = df_petty[df_petty["biz_date"].astype(str) == biz_date_str]
-        if not p_sub.empty:
-            default_petty_df = pd.DataFrame({
-                "項目／用途": p_sub["item"].astype(str),
-                "金額": p_sub["amount"].apply(lambda x: to_int(x, 0)),
-            })
+        denom_row = {
+            "date": close_date.isoformat(),
+            "denom_1000": denom_counts[1000],
+            "denom_500": denom_counts[500],
+            "denom_100": denom_counts[100],
+            "denom_50": denom_counts[50],
+            "denom_20": denom_counts[20],
+            "denom_10": denom_counts[10],
+            "denom_5": denom_counts[5],
+            "denom_1": denom_counts[1],
+            "denom_total": counted_cash,
+            "updated_at": now_str,
+        }
+        append_row_by_header(ws_denom, denom_row, DENOM_HEADERS)
 
-    edited_petty = st.data_editor(
-        default_petty_df,
-        num_rows="dynamic",
-        use_container_width=True,
-        column_config={
-            "項目／用途": st.column_config.TextColumn("項目／用途", required=True),
-            "金額": st.column_config.NumberColumn("金額", min_value=0, step=10, required=True),
-        },
-        key=f"petty_editor_{biz_date_str}",
-    )
+        st.cache_data.clear()
+        st.success(f"已儲存 {close_date.isoformat()} 結帳資料（{deposit_detail}）。")
 
-    petty_rows = []
-    petty_summary_parts = []
-    petty_spent = 0
-    seq = 1
-    if edited_petty is not None and not edited_petty.empty:
-        for _, r in edited_petty.iterrows():
-            item = str(r.get("項目／用途") or "").strip()
-            amt = to_int(r.get("金額"), 0)
-            if item or amt > 0:
-                petty_spent += amt
-                petty_summary_parts.append(f"{item or '未填項目'} {amt}")
-                petty_rows.append([biz_date_str, seq, item, amt, updated_by])
-                seq += 1
+with tab_petty:
+    st.subheader("新增零用金／支出明細")
+    p1, p2, p3, p4 = st.columns(4)
+    with p1:
+        petty_date = st.date_input("支出日期", value=date.today(), key="petty_date")
+    with p2:
+        petty_category = st.selectbox("類別", ["食材／耗材", "包材", "清潔／維修", "其他"])
+    with p3:
+        petty_account = st.selectbox("扣款帳戶", ["現金", "台新", "中信"])
+    with p4:
+        petty_amount = st.number_input("金額", min_value=0, step=10, value=0, key="petty_amount")
 
-    petty_usage_summary = "；".join(petty_summary_parts)
-    petty_close = int(petty_open) + int(petty_transfer) - int(petty_spent)
+    p5, p6 = st.columns(2)
+    with p5:
+        petty_item = st.text_input("品項說明")
+    with p6:
+        petty_operator = st.text_input("經手人", value="安", key="petty_op")
 
-    cash_sales = close_total - open_total
-    total_sales = cash_sales + int(line_pay_sales)
-    expected_next_open = close_total - bank_transfer - int(petty_transfer)
+    petty_notes = st.text_input("備註", key="petty_notes")
 
-    if petty_close < 0:
-        st.warning("今日零用金結算為負數，請確認期初、轉入與支出明細。")
-    if bank_transfer + int(petty_transfer) > close_total:
-        st.warning("「轉入存款 + 轉入零用金」大於櫃台結帳總額。")
+    if st.button("儲存零用金紀錄", use_container_width=True):
+        _, _, ws_petty = get_worksheets()
+        petty_row = {
+            "date": petty_date.isoformat(),
+            "category": petty_category,
+            "item": petty_item.strip(),
+            "amount": petty_amount,
+            "account": petty_account,
+            "operator": petty_operator.strip(),
+            "notes": petty_notes.strip(),
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        append_row_by_header(ws_petty, petty_row, PETTY_HEADERS)
+        st.cache_data.clear()
+        st.success("已儲存零用金紀錄。")
 
-    st.divider()
-    m1, m2, m3 = st.columns(3)
-    m1.metric("現金收入", f"${cash_sales:,}")
-    m2.metric("LINE Pay 收入", f"${int(line_pay_sales):,}")
-    m3.metric("當日總營收", f"${total_sales:,}")
-
-    m4, m5, m6 = st.columns(3)
-    m4.metric("轉入存款總額", f"${bank_transfer:,}")
-    m5.metric("扣轉存／零用金留存", f"${expected_next_open:,}")
-    m6.metric("今日零用金結算", f"${petty_close:,}")
-
-    if deposit_detail:
-        st.caption(f"轉存明細：`{deposit_detail} 存入{bank_name}`")
-
-    note = st.text_input("櫃台備註（例如找零、換鈔、店休）", value="")
-    confirm_overwrite = st.checkbox("確認覆蓋此日期既有紀錄", value=False) if is_update else True
-
-    if st.button("儲存並同步到 Google Sheets", type="primary", use_container_width=True):
-        if not confirm_overwrite:
-            st.error("請先勾選「確認覆蓋此日期既有紀錄」。")
-        else:
-            row_data = [
-                biz_date_str,
-                ym_str,
-                open_total,
-                close_total,
-                cash_sales,
-                int(line_pay_sales),
-                total_sales,
-                bank_name,
-                bank_transfer,
-                int(petty_open),
-                int(petty_transfer),
-                int(petty_spent),
-                petty_close,
-                deposit_detail,
-                petty_usage_summary,
-                note,
-                updated_by,
-            ]
-            upsert_daily_close(row_data, denom_rows, petty_rows, biz_date_str)
-            st.success(f"已同步 {biz_date_str}（{updated_by}）")
-
-# ---------------- Tab 2: 歷史查詢 ----------------
 with tab_history:
-    if df_daily.empty:
-        st.info("目前尚無歷史紀錄。")
+    st.subheader("每日結帳紀錄（含台新／中信轉存）")
+    if not df_daily.empty:
+        s1, s2, s3 = st.columns(3)
+        s1.metric("累計台新轉入", f"{int(df_daily['deposit_taishin'].sum()):,} 元")
+        s2.metric("累計中信轉入", f"{int(df_daily['deposit_ctbc'].sum()):,} 元")
+        s3.metric("累計總轉存", f"{int(df_daily['deposit_total'].sum()):,} 元")
+        st.dataframe(df_daily, use_container_width=True)
     else:
-        hist = df_daily.copy()
-        hist["biz_date"] = hist["biz_date"].astype(str)
-        hist = hist.sort_values("biz_date", ascending=False)
+        st.info("目前尚無每日結帳紀錄。")
 
-        c1, c2 = st.columns(2)
-        selected_date = c1.selectbox("檢視單日明細", hist["biz_date"].tolist())
-        keyword = c2.text_input("關鍵字搜尋", placeholder="杯蓋、台新、店休")
-
-        date_range = st.date_input("查詢區間", value=(date.today().replace(day=1), date.today()))
-        if isinstance(date_range, tuple) and len(date_range) == 2:
-            s_str = date_range[0].strftime("%Y%m%d")
-            e_str = date_range[1].strftime("%Y%m%d")
-            sub = hist[(hist["biz_date"] >= s_str) & (hist["biz_date"] <= e_str)].copy()
-        else:
-            sub = hist.copy()
-
-        if keyword.strip():
-            kw = keyword.strip()
-            mask = pd.Series(False, index=sub.index)
-            for col in ["petty_usage_summary", "note", "bank_name", "updated_by"]:
-                if col in sub.columns:
-                    mask = mask | sub[col].astype(str).str.contains(kw, case=False, na=False)
-            sub = sub[mask]
-
-        st.dataframe(sub, use_container_width=True)
-        st.download_button(
-            "下載篩選結果 CSV",
-            data=sub.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"cash_history_{selected_date}.csv",
-            mime="text/csv",
-        )
-
-        st.markdown(f"**{selected_date} 面額明細**")
-        if not df_denom.empty:
-            st.dataframe(df_denom[df_denom["biz_date"].astype(str) == selected_date], use_container_width=True)
-
-        st.markdown(f"**{selected_date} 零用金逐筆明細**")
-        if not df_petty.empty:
-            st.dataframe(df_petty[df_petty["biz_date"].astype(str) == selected_date], use_container_width=True)
-
-# ---------------- Tab 3: 整月總覽 ----------------
-with tab_month:
-    if df_daily.empty:
-        st.info("目前尚無月結資料。")
+    st.subheader("零用金明細")
+    if not df_petty.empty:
+        st.dataframe(df_petty, use_container_width=True)
     else:
-        m_all = df_daily.copy()
-        m_all["biz_date"] = m_all["biz_date"].astype(str)
-        m_all["year_month"] = (
-            m_all["year_month"].astype(str)
-            if "year_month" in m_all.columns
-            else m_all["biz_date"].str[:6]
-        )
-        months = sorted(m_all["year_month"].unique().tolist(), reverse=True)
-        sel_ym = st.selectbox("選擇月份（YYYYMM）", months)
-
-        m_df = m_all[m_all["year_month"] == sel_ym].copy()
-        for col in ["cash_sales", "line_pay_sales", "total_sales", "bank_transfer", "petty_transfer", "petty_spent"]:
-            m_df[col] = m_df[col].apply(lambda x: to_int(x, 0)) if col in m_df.columns else 0
-
-        a1, a2, a3, a4 = st.columns(4)
-        a1.metric("本月現金", f"${m_df['cash_sales'].sum():,}")
-        a2.metric("LINE Pay", f"${m_df['line_pay_sales'].sum():,}")
-        a3.metric("總營收", f"${m_df['total_sales'].sum():,}")
-        a4.metric("轉存合計", f"${m_df['bank_transfer'].sum():,}")
-
-        b1, b2, b3 = st.columns(3)
-        b1.metric("轉入零用金", f"${m_df['petty_transfer'].sum():,}")
-        b2.metric("零用金支出", f"${m_df['petty_spent'].sum():,}")
-        b3.metric("記帳天數", f"{m_df['biz_date'].nunique()} 天")
-
-        m_view = m_df.sort_values("biz_date")
-        st.dataframe(m_view, use_container_width=True)
-        st.download_button(
-            f"下載 {sel_ym} 整月 CSV",
-            data=m_view.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"antaisui_cash_{sel_ym}.csv",
-            mime="text/csv",
-        )
-
-        if not df_petty.empty and "biz_date" in df_petty.columns:
-            p_month = df_petty[df_petty["biz_date"].astype(str).str.startswith(sel_ym)]
-            if not p_month.empty:
-                with st.expander(f"{sel_ym} 零用金逐筆明細（{len(p_month)} 筆）"):
-                    st.dataframe(p_month, use_container_width=True)
+        st.info("目前尚無零用金紀錄。")
